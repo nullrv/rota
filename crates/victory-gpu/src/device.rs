@@ -395,8 +395,49 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             first_points_at = format_args!("{first:x?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(words) = &description {
+            probe_blobs(SLOT, calls, words);
+        }
     }
     E_NOTIMPL
+}
+
+/// For [`unknown_pipeline`]: each pair of description words that reads as
+/// (address, size) of readable bytes, logged as its offset, size, first four
+/// bytes (a container's tag, else a number) and, for a whole container, the
+/// hash shaders are logged by. Numbers and hashes only.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn probe_blobs(slot: usize, calls: u32, words: &[u64]) {
+    for (i, pair) in words.windows(2).enumerate() {
+        let (at, size) = (pair[0] as usize, pair[1] as usize);
+        if at < 0x1_0000 || size == 0 || size > 16 << 20 {
+            continue;
+        }
+        let mut bytes = vec![0u8; size];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            continue;
+        }
+        let tag = match bytes.get(0..4) {
+            Some(t @ (b"DXBC" | b"XBCH" | b"FSSM" | b"DXIL")) => String::from_utf8_lossy(t).into_owned(),
+            Some(t) => format!("{:#010x}", u32::from_le_bytes([t[0], t[1], t[2], t[3]])),
+            None => "short".to_owned(),
+        };
+        // A container states its own size at +24.
+        let whole = tag == "DXBC"
+            && bytes.get(24..28).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) == Some(size);
+        let hash = whole.then(|| blake3::hash(&bytes).to_hex()[..16].to_owned());
+        tracing::warn!(
+            slot = format_args!("{slot:#x}"),
+            calls,
+            offset = format_args!("{:#x}", 8 * i),
+            size = format_args!("{size:#x}"),
+            tag,
+            whole,
+            hash = hash.as_deref().unwrap_or("-"),
+            "unimplemented pipeline method: a blob in its description"
+        );
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
